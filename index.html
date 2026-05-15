@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Board output</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: ui-sans-serif, system-ui, sans-serif;
+      }
+      body {
+        margin: 0;
+        min-height: 100dvh;
+        display: grid;
+        place-items: center;
+        padding: 1.5rem;
+        background: #0f1216;
+        color: #e8eaef;
+      }
+      .panel {
+        width: min(360px, 100%);
+        padding: 1.25rem 1.5rem;
+        border-radius: 12px;
+        background: #1a1f26;
+      }
+      h1 {
+        font-size: 1rem;
+        font-weight: 600;
+        margin: 0 0 0.65rem;
+      }
+      .hint {
+        margin: 0 0 1rem;
+        font-size: 0.75rem;
+        line-height: 1.45;
+        color: #7d8899;
+      }
+      .row {
+        display: flex;
+        gap: 0.5rem;
+        flex-wrap: wrap;
+      }
+      button {
+        cursor: pointer;
+        border: 0;
+        border-radius: 8px;
+        padding: 0.5rem 0.95rem;
+        font-size: 0.875rem;
+        font-weight: 600;
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      #record {
+        background: #e85d56;
+        color: #fff;
+      }
+      #record.recording {
+        background: #2d8659;
+      }
+      #stop {
+        background: #3d454f;
+        color: #fff;
+      }
+      #levels {
+        margin-top: 0.85rem;
+        height: 5px;
+        border-radius: 3px;
+        background: #0f1216;
+        overflow: hidden;
+      }
+      #levels span {
+        display: block;
+        height: 100%;
+        width: 0%;
+        background: linear-gradient(90deg, #e85d56, #f0b429);
+      }
+      .status {
+        margin-top: 0.65rem;
+        font-size: 0.75rem;
+        color: #7d8899;
+      }
+      .download-section {
+        margin-top: 1rem;
+        padding-top: 0.85rem;
+        border-top: 1px solid #2a323c;
+      }
+      .download-section[hidden] {
+        display: none !important;
+      }
+      .download-section a {
+        display: inline-block;
+        border-radius: 8px;
+        padding: 0.45rem 0.85rem;
+        font-size: 0.8125rem;
+        font-weight: 600;
+        text-decoration: none;
+        background: #2d6a4f;
+        color: #fff;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="panel">
+      <h1>Stereo screen / system mix</h1>
+      <p class="hint">
+        Record → pick <strong>screen</strong> (or window/tab) → enable <strong>share audio</strong> if shown → Stop → file in
+        Downloads.
+      </p>
+      <div class="row">
+        <button type="button" id="record">Record</button>
+        <button type="button" id="stop" disabled>Stop</button>
+      </div>
+      <div id="levels"><span id="meter"></span></div>
+      <p class="status" id="status"></p>
+      <div id="downloadSection" class="download-section" hidden>
+        <a id="downloadLink" href="#" download>Download</a>
+      </div>
+    </div>
+    <script>
+      (function () {
+        var recordBtn = document.getElementById("record");
+        var stopBtn = document.getElementById("stop");
+        var statusEl = document.getElementById("status");
+        var meterFill = document.getElementById("meter");
+        var dlSection = document.getElementById("downloadSection");
+        var dlLink = document.getElementById("downloadLink");
+
+        /** Bias: full screen → system mix; chain loosens if needed. Browser only; one OS permission dialog remains. */
+        var SHARE_SURFACE = "monitor";
+
+        var ENCODE_MIMES = [
+          "audio/mp4;codecs=mp4a.40.2",
+          "audio/mp4",
+          "audio/webm;codecs=opus",
+          "audio/webm",
+        ];
+
+        var stereo = {
+          channelCount: 2,
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        };
+
+        var displayStream = null;
+        var meterCtx = null;
+        var meterAnalyser = null;
+        var meterRaf = 0;
+        var recorder = null;
+        var chunks = [];
+
+        function pickMime() {
+          for (var i = 0; i < ENCODE_MIMES.length; i++) {
+            if (MediaRecorder.isTypeSupported(ENCODE_MIMES[i])) return ENCODE_MIMES[i];
+          }
+          return "";
+        }
+
+        function prefer8080Tab() {
+          return (
+            location.port === "8080" &&
+            (location.hostname === "localhost" || location.hostname === "127.0.0.1")
+          );
+        }
+
+        function revokeBlob() {
+          var h = dlLink.getAttribute("href") || "";
+          if (h.indexOf("blob:") === 0) URL.revokeObjectURL(h);
+        }
+
+        function hideDl() {
+          dlSection.hidden = true;
+          revokeBlob();
+          dlLink.removeAttribute("download");
+          dlLink.setAttribute("href", "#");
+        }
+
+        function extForMime(m) {
+          var t = (m || "").toLowerCase();
+          return t.indexOf("mp4") !== -1 || t.indexOf("aac") !== -1 || t.indexOf("m4a") !== -1 ? "m4a" : "webm";
+        }
+
+        function vid(surface, preferTab) {
+          var o = { frameRate: { max: 1 }, width: { max: 128 }, height: { max: 96 } };
+          if (surface) o.displaySurface = surface;
+          if (preferTab) o.preferCurrentTab = true;
+          return o;
+        }
+
+        async function captureChain(list) {
+          var last;
+          var gdm = navigator.mediaDevices.getDisplayMedia.bind(navigator.mediaDevices);
+          for (var i = 0; i < list.length; i++) {
+            try {
+              return await gdm(list[i]);
+            } catch (e) {
+              last = e;
+              var n = e && e.name;
+              var msg = (e && e.message) || "";
+              if (
+                n === "NotAllowedError" ||
+                n === "AbortError" ||
+                /permission denied|canceled|cancell?ed/i.test(msg)
+              ) {
+                throw e;
+              }
+            }
+          }
+          throw last;
+        }
+
+        async function capture() {
+          var wantTab = prefer8080Tab();
+          var attempts = [];
+
+          attempts.push({ audio: stereo, video: vid(SHARE_SURFACE, false) });
+          attempts.push({ audio: stereo, video: vid(SHARE_SURFACE, wantTab) });
+          attempts.push({ audio: stereo, video: vid("browser", false) });
+          attempts.push({ audio: stereo, video: vid(undefined, false) });
+          attempts.push({ audio: stereo, video: vid(undefined, wantTab) });
+          attempts.push({ audio: true, video: vid(undefined, false) });
+          attempts.push({ audio: stereo, video: false });
+          attempts.push({ audio: true, video: false });
+
+          displayStream = await captureChain(attempts);
+
+          displayStream.getAudioTracks().forEach(function (t) {
+            t.onended = function () {
+              stop();
+            };
+          });
+
+          var audioTracks = displayStream.getAudioTracks().filter(function (t) {
+            return t.readyState === "live";
+          });
+          if (!audioTracks.length) throw new Error("Turn on Share audio.");
+
+          return new MediaStream(audioTracks);
+        }
+
+        function startMeter(stream) {
+          stopMeter();
+          meterCtx = new AudioContext({});
+          var src = meterCtx.createMediaStreamSource(stream);
+          meterAnalyser = meterCtx.createAnalyser();
+          meterAnalyser.fftSize = 512;
+          src.connect(meterAnalyser);
+          var data = new Uint8Array(meterAnalyser.frequencyBinCount);
+
+          function tick() {
+            if (!meterAnalyser) return;
+            meterAnalyser.getByteFrequencyData(data);
+            var s = 0;
+            for (var i = 0; i < data.length; i++) s += data[i];
+            var avg = s / data.length / 255;
+            meterFill.style.width = Math.min(100, Math.round(avg * 400)) + "%";
+            meterRaf = requestAnimationFrame(tick);
+          }
+          meterRaf = requestAnimationFrame(tick);
+        }
+
+        function stopMeter() {
+          cancelAnimationFrame(meterRaf);
+          meterRaf = 0;
+          meterAnalyser = null;
+          if (meterCtx && meterCtx.state !== "closed") meterCtx.close();
+          meterCtx = null;
+          meterFill.style.width = "0%";
+        }
+
+        function endCapture() {
+          stopMeter();
+          if (displayStream) {
+            displayStream.getTracks().forEach(function (t) {
+              t.stop();
+            });
+            displayStream = null;
+          }
+        }
+
+        function saveBlob(blob, filename) {
+          revokeBlob();
+          var url = URL.createObjectURL(blob);
+          dlLink.href = url;
+          dlLink.download = filename;
+          dlLink.textContent = filename;
+          dlSection.hidden = false;
+          requestAnimationFrame(function () {
+            try {
+              dlLink.click();
+            } catch (_) {}
+          });
+        }
+
+        function onStopRecording() {
+          var mimeGuess = recorder && recorder.mimeType ? recorder.mimeType : "";
+          var chunkType = "";
+          for (var i = 0; i < chunks.length; i++) {
+            if (chunks[i] && chunks[i].type) {
+              chunkType = chunks[i].type;
+              break;
+            }
+          }
+          var t = mimeGuess || chunkType || "audio/webm";
+
+          endCapture();
+          recorder = null;
+
+          var blob =
+            chunks.length > 0
+              ? new Blob(chunks, { type: t })
+              : null;
+          chunks = [];
+
+          if (!blob || !blob.size) {
+            hideDl();
+            statusEl.textContent = "Nothing recorded.";
+            return;
+          }
+
+          var name = "output-" + Date.now() + "." + extForMime(blob.type);
+          saveBlob(blob, name);
+          statusEl.textContent = "Saved as " + name + " → Downloads.";
+        }
+
+        async function start() {
+          if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia || !MediaRecorder) {
+            statusEl.textContent = "Needs Chrome / Edge / desktop Safari.";
+            return;
+          }
+          if (location.protocol === "file:") {
+            statusEl.textContent = "Serve over http://localhost (not file://).";
+            return;
+          }
+          if (!window.isSecureContext) {
+            statusEl.textContent = "Needs https or localhost.";
+            return;
+          }
+
+          hideDl();
+          chunks.length = 0;
+          recordBtn.disabled = true;
+          stopBtn.disabled = true;
+
+          try {
+            var stream = await capture();
+            startMeter(stream);
+
+            var mime = pickMime();
+            recorder = mime
+              ? new MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: 256000 })
+              : new MediaRecorder(stream, { audioBitsPerSecond: 256000 });
+            recorder.ondataavailable = function (ev) {
+              if (ev.data && ev.data.size) chunks.push(ev.data);
+            };
+            recorder.onstop = onStopRecording;
+
+            recorder.start(200);
+            recordBtn.disabled = true;
+            stopBtn.disabled = false;
+            recordBtn.classList.add("recording");
+
+            recorder.stream.getAudioTracks().forEach(function (track) {
+              track.addEventListener("ended", function () {
+                stop();
+              });
+            });
+
+            statusEl.textContent = "Recording… Stop when done.";
+          } catch (err) {
+            endCapture();
+            recordBtn.disabled = false;
+            recordBtn.classList.remove("recording");
+            stopBtn.disabled = true;
+            var msg = ((err && err.message) || String(err)).trim();
+            if (/permission|canceled|cancell?ed|denied|NotAllowed/i.test(msg + "," + ((err && err.name) || ""))) {
+              statusEl.textContent = "Canceled or blocked — allow capture + share audio.";
+            } else {
+              statusEl.textContent = msg || "Capture failed.";
+            }
+          }
+        }
+
+        function stop() {
+          stopBtn.disabled = true;
+          if (recorder && (recorder.state === "recording" || recorder.state === "paused")) {
+            try {
+              if (typeof recorder.requestData === "function") recorder.requestData();
+            } catch (_) {}
+            recorder.stop();
+          } else {
+            onStopRecording();
+          }
+          recordBtn.disabled = false;
+          recordBtn.classList.remove("recording");
+
+          recordBtn.textContent = "Record";
+          stopBtn.textContent = "Stop";
+        }
+
+        recordBtn.textContent = "Record";
+        stopBtn.textContent = "Stop";
+        statusEl.textContent = "Idle.";
+
+        recordBtn.addEventListener("click", start);
+        stopBtn.addEventListener("click", function () {
+          stop();
+        });
+      })();
+    </script>
+  </body>
+</html>
